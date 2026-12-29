@@ -33,6 +33,7 @@ jobs:
         env:
           TEST_ONLY: ${{ inputs.test_only }}
           WATCH_URL: ${{ secrets.WATCH_URL }}
+          SEARCH_TOKEN: ${{ github.token }}
           XTUIS_TOKEN: ${{ secrets.XTUIS_TOKEN }}
         shell: python
         run: |
@@ -67,17 +68,82 @@ jobs:
           box = Fernet(base64.urlsafe_b64encode(hashlib.sha256(("queue:" + url).encode()).digest()))
           queue = pathlib.Path("pending.bin")
           
+          import html, xml.etree.ElementTree as ET
+          from email.utils import parsedate_to_datetime
+          gh_token = os.environ.pop("SEARCH_TOKEN", "")
+          brand = re.compile(r"gpt|openai|codex|gemini|google|谷歌|antigravity|vertex ai|claude|克劳德|anthropic|sonnet|opus|chatgpt", re.I)
+          free = re.compile(r"免费|白嫖|公益|免单|(?<!\d)0[美元刀价]|[€$]0\b|试用|赠送|送.{0,8}(积分|额度|月|年|credit)|限免|免费档|free\b|free[-_]|giveaway|重置额度|额度翻倍", re.I)
+          proxy = re.compile(r"反代|逆向|2api|reverse.proxy|to.api|公益站|会员转|转api",re.I)
+          noise = re.compile(r"求助|求问|有没有|求推荐|请问|怎么|如何|求一个|收购|代充|代验|kyc|接码|封号|跑路|已失效|已过期|已结束|不可用|抽奖结束|富可敌国|高级推广|买一送一|代开|出售|求购|[?？]$",re.I)
+          
           def priority(d):
-              text = " ".join(str(d.get(k) or "") for k in ("title","conditions","risk_note","value_text"))
-              if re.search(r"需充值|需付费|需邀请|仅限企业|仅限学生|初创计划|需融资|需实名|需绑卡|自动续费|已过期|已失效", text):
+              title = re.sub(r"(谷歌|Google)(/GitHub)?\s*(登录|登陆|注册|sign.in)", "", d["title"],flags=re.I)
+              if noise.search(title) or not brand.search(title):
                   return False
-              try:
-                  value = float(d.get("value_usd") or 0)
-              except ValueError:
-                  value = 0
-              easy = re.search(r"免绑卡|无需绑卡|不绑卡|不要信用卡|直接领取", text)
-              benefit = re.search(r"永久免费|终身免费|限时免费领取|免费.{0,5}(一年|半年|[3-9]个月|12个月)|免费升级.{0,6}(Pro|Plus|Max)", text, re.I)
-              return bool((easy or d.get("deal_type") == "truly_free") and (value >= 50 or benefit))
+              return bool(free.search(title) or proxy.search(title) or
+                          d.get("deal_type") in ("truly_free","free_trial") or
+                          re.search(r"免费试用|免费领取|赠送|免费额度", str(d.get("value_text",""))))
+          
+          def fetch(address, github=False):
+              headers = {"User-Agent":"DealWatch/1.0"}
+              if github and gh_token:
+                  headers["Authorization"] = "Bearer " + gh_token
+              with urllib.request.urlopen(urllib.request.Request(address,headers=headers),timeout=14) as r:
+                  return r.read(8000000)
+          
+          def linux(category):
+              rss = ET.fromstring(fetch("https://linuxdorss.longpink.com/"+category+".xml"))
+              items = rss.findall(".//item")
+              if not items:
+                  raise ValueError()
+              for item in items:
+                  title = item.findtext("title") or ""
+                  link = item.findtext("link") or ""
+                  if not re.fullmatch(r"https://linux\.do/t/(?:[^/]+/)?\d+/?",link):
+                      continue
+                  if datetime.now(timezone.utc)-parsedate_to_datetime(item.findtext("pubDate")) > timedelta(days=3):
+                      continue
+                  if priority(dict(title=title)):
+                      yield "ld:"+link.rstrip("/").split("/")[-1], dict(title=title,source_url=link,
+                          conditions="Linux.do 社区分享，资格与有效期请查看原帖。")
+          
+          def github(query):
+              params=urllib.parse.urlencode(dict(q=query+" archived:false fork:false stars:>=3",sort="updated",per_page=50))
+              result=json.loads(fetch("https://api.github.com/search/repositories?"+params,True))
+              for repo in result["items"]:
+                  name=repo["full_name"]
+                  desc=" ".join((repo.get("description") or "").split())[:160]
+                  if not re.fullmatch(r"[\w.-]+/[\w.-]+",name):
+                      continue
+                  title=name+" "+desc
+                  if (datetime.now(timezone.utc)-datetime.fromisoformat(repo["created_at"].replace("Z","+00:00"))).days>30:
+                      continue
+                  if priority(dict(title=title)):
+                      yield "gh:"+str(repo["id"]),dict(title=title,source_url="https://github.com/"+name,
+                          conditions="GitHub 开源项目，未审计。不要提交账号凭据。")
+          
+          def extra(rows):
+              initialized=set()
+              for name,fn,arg in [
+                  ("Welfare",linux,"welfare"), ("Resources",linux,"resource"),
+                  ("GitHubProxy",github,"claude2api OR gemini2api OR codex2api OR chatgpt2api OR gpt2api"),
+                  ("GitHubFree",github,'free-gemini OR free-chatgpt OR free-claude OR free-codex in:name')]:
+                  try:
+                      found=dict(fn(arg))
+                  except Exception as exc:
+                      print(name,"unavailable",type(exc).__name__,getattr(exc,"code",0))
+                      continue
+                  print(name,"matches",len(found))
+                  marker=hashlib.sha256((url+"@"+name).encode()).hexdigest()
+                  for ident,d in found.items():
+                      key=hashlib.sha256((url+"/"+ident).encode()).hexdigest()
+                      rows[key]=d
+                      if marker not in seen:
+                          initialized.add(key)
+                  initialized.add(marker)
+              changed=bool(initialized-seen)
+              seen.update(initialized)
+              return changed
           
           def line(d):
               def clean(x):
@@ -85,7 +151,8 @@ jobs:
               link = d.get("official_url") or d.get("source_url") or ""
               if not re.fullmatch(r"https://[^\s<>()]{1,500}", link):
                   link = ""
-              return "**" + clean(d["title"])[:120] + "**  \n" + clean(d.get("conditions") or d.get("description"))[:100] + "  \n" + link
+              label = "" if link.startswith(("https://github.com/", "https://linux.do/")) else "情报中心 · "
+              return "**" + label + clean(d["title"])[:120] + "**  \n" + clean(d.get("conditions") or d.get("description"))[:100] + "  \n" + link
           
           def notify(title, body):
               if not re.fullmatch(r"[\w-]{8,180}", token):
@@ -111,7 +178,7 @@ jobs:
                       subprocess.run(["git", *args], check=True)
           
           def process(rows, now):
-              if not seen or not rows:
+              if not seen:
                   raise SystemExit("Missing baseline or page data")
               data = json.loads(box.decrypt(queue.read_bytes())) if queue.exists() else dict(items={},day="",used=0,last="")
               today = now.date().isoformat()
@@ -119,12 +186,15 @@ jobs:
               pending = data["items"]
               if data["day"] != today:
                   data.update(day=today, used=0)
+              changed = extra(rows)
+              if not rows:
+                  print("No matching rows; checking backlog")
               fresh = rows.keys() - seen
               print("Visible:", len(rows), "New:", len(fresh), "Configured:", bool(token))
               for k in rows:
                   if k in fresh:
                       pending[k] = [priority(rows[k]), today if now.hour < 18 else (now.date()+timedelta(days=1)).isoformat(), line(rows[k])]
-              if fresh:
+              if fresh or changed:
                   seen.update(fresh)
                   save(data)
               if not token:
@@ -166,5 +236,6 @@ jobs:
                   except Exception as exc:
                       print("Read failed:", type(exc).__name__)
               else:
-                  raise SystemExit("Failed to load page data")
+                  print("Muse unavailable")
+                  rows = {}
               process(rows, datetime.now(timezone(timedelta(hours=8))))
