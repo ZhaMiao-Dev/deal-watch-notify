@@ -142,7 +142,7 @@ def personal_feed():
     address, _, credential = os.environ["MUSE_FEED"].strip().partition("#")
     if not re.fullmatch(r"https://deal-muse-inbox-[a-z0-9]+\.[a-z0-9-]+\.workers\.dev/feed",address) or not re.fullmatch(r"[a-f0-9]{64}",credential):
         raise ValueError()
-    request = urllib.request.Request(address, headers={"Authorization":"Bearer "+credential})
+    request = urllib.request.Request(address, headers={"User-Agent":"DealWatch/1.0","Authorization":"Bearer "+credential})
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,*args):
             return None
