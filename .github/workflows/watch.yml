@@ -1,0 +1,106 @@
+name: Deal watch
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/watch.yml']
+  schedule:
+    - cron: '3-58/5 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: deal-watch
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: Prepare browser driver
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          python -m pip install --quiet playwright==1.65.3
+      - name: Compare and notify
+        env:
+          WATCH_URL: ${{ secrets.WATCH_URL }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        shell: python
+        run: |
+          import os, json, html, hashlib, pathlib, urllib.request, subprocess
+          from playwright.sync_api import sync_playwright
+          
+          url = os.environ.pop("WATCH_URL")
+          token = os.environ.pop("PUSHPLUS_TOKEN", "").strip()
+          if not url.startswith("https://muse.ai/s/"):
+              raise SystemExit("Configure WATCH_URL")
+          state = pathlib.Path("seen.txt")
+          seen = set(state.read_text().splitlines()) if state.exists() else set()
+          
+          def scan():
+              with sync_playwright() as pw:
+                  browser = pw.chromium.launch(channel=os.getenv("CHANNEL", "chrome"))
+                  page = browser.new_page()
+                  with page.expect_response(lambda r: r.url.endswith("/actions") and
+                          '"listDeals"' in (r.request.post_data or ""), timeout=60000) as event:
+                      page.goto(url, wait_until="domcontentloaded", timeout=50000)
+                  rows = event.value.json()["data"]["deals"]
+                  if not rows:
+                      raise ValueError("empty")
+                  return {hashlib.sha256((url + "/" + str(int(d["id"]))).encode()).hexdigest(): d
+                          for d in rows if d["title"]}
+          
+          def save():
+              state.write_text("".join(k + "\n" for k in sorted(seen)))
+              if os.getenv("GITHUB_ACTIONS") == "true":
+                  for command in [["add", "seen.txt"], ["commit", "-m", "Update notification checkpoint"], ["push"]]:
+                      subprocess.run(["git", *command], check=True)
+          
+          def send(batch):
+              parts = []
+              for item in batch:
+                  link = item.get("official_url") or item.get("source_url") or ""
+                  title = html.escape(item["title"][:150])
+                  if link.startswith("https://"):
+                      title = f'<a href="{html.escape(link)}">{title}</a>'
+                  detail = html.escape(str(item.get("conditions") or item.get("description") or "")[:130])
+                  parts.append(f"<b>{title}</b><br>{detail}<br>领取前请核对活动条件")
+              payload = dict(token=token, title=f"新增 {len(batch)} 条优惠", content="<hr>".join(parts),
+                             channel="wechat", template="html")
+              req = urllib.request.Request("https://www.pushplus.plus/send", json.dumps(payload).encode(),
+                                           {"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  result = json.load(resp)
+              if result.get("code") != 200:
+                  raise SystemExit("PushPlus rejected request, code " + str(int(result.get("code", 0))))
+          
+          def process(rows):
+              if not rows:
+                  raise SystemExit("Empty list")
+              fresh = [k for k in rows if k not in seen]
+              print("Visible:", len(rows), "Unseen:", len(fresh), "Push configured:", bool(token))
+              if not seen:
+                  seen.update(rows)
+                  save()
+                  print("Baseline only")
+              elif fresh and not token:
+                  print("Waiting for PUSHPLUS_TOKEN. New items remain unread.")
+              else:
+                  for i in range(0, len(fresh), 5):
+                      keys = fresh[i:i+5]
+                      send([rows[k] for k in keys])
+                      seen.update(keys)
+                      save()
+          
+          if __name__ == "__main__":
+              for attempt in range(2):
+                  try:
+                      rows = scan()
+                      break
+                  except Exception as exc:
+                      print("Read failed:", type(exc).__name__)
+              else:
+                  raise SystemExit("Failed to load page data")
+              process(rows)
